@@ -1,0 +1,175 @@
+<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Emissor de MDF-e</title>
+<style>
+:root{--bg:#eef1ef;--card:#fff;--tx:#17241f;--ln:#b9c6bf;--ac:#0b6b50;color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--bg:#101815;--card:#18231f;--tx:#e4ede8;--ln:#3b4b44;--ac:#4fc3a0}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 "Segoe UI",system-ui,sans-serif}
+main{max-width:920px;margin:auto;padding:20px}h1{border-bottom:6px double var(--ac);padding-bottom:8px}
+fieldset{background:var(--card);border:1px solid var(--ln);margin:0 0 16px;padding:14px;display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+legend{font-weight:700;color:var(--ac)}label{display:block;font-size:13px}
+input,select,textarea{width:100%;padding:7px;font:inherit;background:var(--card);color:var(--tx);border:1px solid var(--ln)}
+textarea{font:12px monospace}.w{grid-column:1/-1}
+button{font:inherit;padding:9px 16px;margin:0 6px 8px 0;background:var(--ac);color:var(--card);border:0;cursor:pointer}button:disabled{opacity:.5}
+pre{white-space:pre-wrap;word-break:break-all;background:var(--card);border-left:4px solid var(--ac);padding:10px}
+#solta{display:block;margin:0 0 16px;padding:22px 14px;text-align:center;font-size:15px;background:var(--card);border:2px dashed var(--ac);cursor:pointer}
+#solta.sobre{outline:3px solid var(--ac)}#solta:focus-within{outline:2px solid var(--ac);outline-offset:2px}
+#xmlNfe{position:absolute;width:1px;height:1px;padding:0;border:0;opacity:0}#xmlMsg{display:block;margin-top:6px;font-size:13px;white-space:pre-line}
+</style>
+<main><h1>Emissor de MDF-e (modal rodoviário)</h1>
+<label id="solta"><strong>Solte aqui o XML da NF-e</strong> ou clique para escolher o arquivo<input type="file" id="xmlNfe" accept=".xml,text/xml,application/xml"><span id="xmlMsg" aria-live="polite">Preenche o emitente, os municípios e CEPs de carga e descarga e a chave da NF-e.</span></label>
+<form id="f"></form>
+<p><button id="gerar">Gerar JSON</button></p>
+<label>JSON que será enviado (revise e edite se precisar; o token é incluído no envio)<textarea id="json" rows="16"></textarea></label>
+<p><button id="emitir">Emitir MDF-e</button><button id="status">Consultar status</button><button id="baixar">Baixar XML e DAMDFE</button></p>
+<label>nsNRec<input id="nsNRec"></label><label>Chave do MDF-e<input id="chave" maxlength="44"></label>
+<pre id="log" aria-live="polite">Preencha os dados, gere o JSON e comece em homologação.</pre><div id="links"></div></main>
+<script>
+// campo: "id|rótulo|valor inicial"  (* no fim do rótulo = obrigatório; opções: "a=Texto;b=Texto")
+const S={
+"Conexão":["token|Token de acesso (X-AUTH-TOKEN)*","base|URL da API (opcional)","tpAmb|Ambiente|2=Homologação;1=Produção"],
+"Identificação":["cUF|Código IBGE da UF do emitente*|32","tpEmit|Tipo de emitente|1=Prestador de transporte;2=Carga própria;3=CT-e globalizado","serie|Série*|1","nMDF|Número do MDF-e*","UFIni|UF de início*|ES","UFFim|UF de fim*","percurso|UFs do percurso (ex.: MG,SP)","cMunC|Cód. IBGE do município de carga*","xMunC|Município de carga*"],
+"Emitente":["CNPJ|CNPJ*","IE|Inscrição estadual*","xNome|Razão social*","xFant|Nome fantasia","xLgr|Logradouro*","nro|Número*","xBairro|Bairro*","cMun|Cód. IBGE do município*","xMun|Município*","CEP|CEP*","UF|UF*|ES","fone|Telefone"],
+"Veículo e condutor":["RNTRC|RNTRC","placa|Placa*","tara|Tara (kg)*","capKG|Capacidade (kg)","ufV|UF do veículo*|ES","tpRod|Rodado|01=Truck;02=Toco;03=Cavalo mecânico;04=VAN;05=Utilitário;06=Outros","tpCar|Carroceria|00=Não aplicável;01=Aberta;02=Fechada/baú;03=Graneleira;04=Porta-container;05=Sider","condNome|Nome do condutor*","condCPF|CPF do condutor*"],
+"Descarga e documentos":["cMunD|Cód. IBGE do município de descarga*","xMunD|Município de descarga*","nfe|Chaves de NF-e (uma por linha)|#","cte|Chaves de CT-e (uma por linha)|#"],
+"Carga e totais":["tpCarga|Tipo de carga|05=Carga geral;01=Granel sólido;02=Granel líquido;03=Frigorificada;04=Conteinerizada","xProd|Produto predominante*","cepC|CEP de carregamento (lotação)","cepD|CEP de descarregamento (lotação)","vCarga|Valor da carga (R$)*","cUnid|Unidade|01=KG;02=TON","qCarga|Peso bruto*","infCpl|Informações complementares"],
+"Seguro (obrigatório para prestador de transporte)":["respSeg|Responsável|1=Emitente;2=Contratante","respDoc|CNPJ do contratante (se for o responsável)","xSeg|Seguradora","cnpjSeg|CNPJ da seguradora","nApol|Apólice","nAver|Averbação"]};
+const $=i=>document.getElementById(i), v=i=>$(i).value.trim(), num=i=>v(i).replace(/\D/g,'');
+for(const [t,cs] of Object.entries(S)){
+  $('f').insertAdjacentHTML('beforeend',`<fieldset><legend>${t}</legend>${cs.map(c=>{
+    const [id,r,d='']=c.split('|'), q=r.includes('*')?'required':'';
+    const el=d==='#'?`<textarea id="${id}" rows="4"></textarea>`:d.includes('=')?`<select id="${id}">${d.split(';').map(o=>{const [a,b]=o.split('=');return `<option value="${a}">${b}</option>`}).join('')}</select>`:`<input id="${id}" value="${d}" ${q} ${id==='token'?'type="password"':''}>`;
+    return `<label class="${d==='#'?'w':''}">${r}${el}</label>`}).join('')}</fieldset>`);
+}
+// ---- Importação do XML da NF-e ----
+const filho=(p,n)=>p?[...p.children].find(e=>e.localName===n):undefined;
+const txt=(p,n)=>(filho(p,n)?.textContent||'').trim();
+async function importarNFe(arq){
+  // respeita a codificação declarada no XML (UTF-8, ISO-8859-1...)
+  const buf=await arq.arrayBuffer();
+  const enc=/^[^>]*encoding=["']([\w-]+)["']/.exec(new TextDecoder('latin1').decode(buf.slice(0,200)))?.[1]||'utf-8';
+  const doc=new DOMParser().parseFromString(new TextDecoder(enc).decode(buf),'application/xml');
+  if(doc.getElementsByTagName('parsererror').length) throw Error('O arquivo não é um XML válido.');
+  const inf=doc.getElementsByTagNameNS('*','infNFe')[0];
+  if(!inf) throw Error('Este XML não é de uma NF-e (grupo infNFe não encontrado).');
+  const emit=filho(inf,'emit'), ee=filho(emit,'enderEmit'), dest=filho(inf,'dest'), ed=filho(dest,'enderDest');
+  if(!emit||!ee) throw Error('O XML não tem os dados do emitente.');
+  const exterior=txt(ed,'cMun')==='9999999'||txt(ed,'UF')==='EX';
+  const campos={
+    CNPJ:txt(emit,'CNPJ'),IE:txt(emit,'IE'),xNome:txt(emit,'xNome'),xFant:txt(emit,'xFant'),
+    xLgr:txt(ee,'xLgr'),nro:txt(ee,'nro'),xBairro:txt(ee,'xBairro'),cMun:txt(ee,'cMun'),xMun:txt(ee,'xMun'),CEP:txt(ee,'CEP'),UF:txt(ee,'UF'),fone:txt(ee,'fone'),
+    cUF:txt(ee,'cMun').slice(0,2),UFIni:txt(ee,'UF'),cMunC:txt(ee,'cMun'),xMunC:txt(ee,'xMun'),
+    cMunD:exterior?'':txt(ed,'cMun'),xMunD:exterior?'':txt(ed,'xMun'),
+    cepC:txt(ee,'CEP'),cepD:exterior?'':txt(ed,'CEP')};
+  const avisos=[];
+  // chave: atributo Id do infNFe ou, na falta dele, o protocolo de autorização
+  const chave=[inf.getAttribute('Id'),doc.getElementsByTagNameNS('*','chNFe')[0]?.textContent].map(x=>(x||'').replace(/\D/g,'')).find(x=>x.length===44);
+  // mesma origem e mesmo destino: soma a chave às que já estão no campo; senão, recomeça a lista
+  const atuais=chaves('nfe'), igual=(id,x)=>!v(id)||v(id)===x;
+  const soma=igual('CNPJ',campos.CNPJ)&&igual('cMunC',campos.cMunC)&&igual('cMunD',campos.cMunD);
+  const lista=[...new Set([...(soma?atuais:[]),...(chave?[chave]:[])])];
+  if(atuais.length&&!soma) avisos.push('emitente ou município diferente do que estava no formulário; as chaves de NF-e anteriores foram retiradas.');
+  if(!chave) avisos.push('chave não encontrada no XML; informe-a manualmente.');
+  if(soma&&atuais.some(c=>c!==chave)&&num('cepD')&&num('cepD')!==campos.cepD) avisos.push('o CEP de descarregamento mudou para o desta nota; confira.');
+  $('nfe').value=lista.join('\n');
+  // campos ausentes no XML ficam vazios, para não misturar dados de outra nota
+  for(const [id,x] of Object.entries(campos)) $(id).value=x;
+  if(!campos.CNPJ) avisos.push('o emitente da nota não tem CNPJ.');
+  if(exterior) avisos.push('o destinatário é do exterior; informe o município de descarga.');
+  else if(!campos.cMunD) avisos.push('a nota não traz o município do destinatário; informe o de descarga.');
+  const outro=(g,c)=>{const m=txt(filho(inf,g),'cMun');return m&&m!==c?txt(filho(inf,g),'xMun')+'/'+txt(filho(inf,g),'UF'):''};
+  const ret=outro('retirada',campos.cMunC), ent=outro('entrega',campos.cMunD);
+  if(ret) avisos.push('a nota indica retirada em '+ret+'; confira o município de carga.');
+  if(ent) avisos.push('a nota indica entrega em '+ent+'; confira o município de descarga.');
+  if(v('json')) avisos.push('o JSON abaixo é anterior a esta importação; gere de novo.');
+  return `Campos preenchidos com ${arq.name}. Chaves de NF-e na lista: ${lista.length}.`+avisos.map(a=>'\nAtenção: '+a).join('');
+}
+async function receber(arqs){
+  if(!arqs.length) return;
+  try{
+    if(arqs.length>1) throw Error('Solte um XML por vez.');
+    $('xmlMsg').textContent=await importarNFe(arqs[0]);
+  }catch(x){$('xmlMsg').textContent='Não importado: '+x.message}
+}
+$('xmlNfe').onchange=async e=>{await receber([...e.target.files]);e.target.value=''};
+// soltar fora da área não pode abrir o XML no lugar da página
+for(const ev of ['dragover','drop']) window.addEventListener(ev,e=>e.preventDefault());
+$('solta').ondragover=()=>$('solta').classList.add('sobre');
+$('solta').ondragleave=()=>$('solta').classList.remove('sobre');
+$('solta').ondrop=e=>{$('solta').classList.remove('sobre');receber([...e.dataTransfer.files])};
+// remove campos vazios
+const limpa=o=>Array.isArray(o)?o.map(limpa).filter(x=>x!==undefined):o&&typeof o==='object'?(e=>e.length?Object.fromEntries(e):undefined)(Object.entries(o).map(([k,x])=>[k,limpa(x)]).filter(([,x])=>x!==undefined&&!(Array.isArray(x)&&!x.length))):o===''?undefined:o;
+const dec=(i,n)=>{let s=v(i);if(s.includes(','))s=s.replace(/\./g,'').replace(',','.');return (+s).toFixed(n)};
+const chaves=i=>v(i).split(/\n/).map(x=>x.replace(/\D/g,'')).filter(Boolean);
+function dv(k){let p=2,s=0;for(let i=k.length-1;i>=0;i--){s+=k[i]*p;p=p===9?2:p+1}const r=s%11;return r<2?0:11-r}
+function montar(){
+  const nfe=chaves('nfe'), cte=chaves('cte');
+  if([...nfe,...cte].some(c=>c.length!==44)) throw Error('Cada chave de NF-e/CT-e precisa ter 44 dígitos.');
+  if(!nfe.length&&!cte.length) throw Error('Informe ao menos uma NF-e ou CT-e.');
+  const d=new Date(), z=n=>String(n).padStart(2,'0'), off=-d.getTimezoneOffset();
+  const dh=`${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}T${z(d.getHours())}:${z(d.getMinutes())}:${z(d.getSeconds())}${off<0?'-':'+'}${z(Math.floor(Math.abs(off)/60))}:${z(Math.abs(off)%60)}`;
+  const cMDF=String(Math.floor(Math.random()*1e8)).padStart(8,'0');
+  const k=v('cUF')+dh.slice(2,4)+dh.slice(5,7)+num('CNPJ').padStart(14,'0')+'58'+v('serie').padStart(3,'0')+v('nMDF').padStart(9,'0')+'1'+cMDF;
+  $('chave').value=k+dv(k);
+  return limpa({MDFe:{infMDFe:{versao:'3.00',
+    ide:{cUF:v('cUF'),tpAmb:v('tpAmb'),tpEmit:v('tpEmit'),mod:'58',serie:v('serie'),nMDF:v('nMDF'),cMDF,cDV:String(dv(k)),modal:'1',dhEmi:dh,tpEmis:'1',procEmi:'0',verProc:'1.0',UFIni:v('UFIni').toUpperCase(),UFFim:v('UFFim').toUpperCase(),
+      infMunCarrega:[{cMunCarrega:v('cMunC'),xMunCarrega:v('xMunC')}],infPercurso:v('percurso').toUpperCase().split(/[,; ]+/).filter(Boolean).map(UFPer=>({UFPer}))},
+    emit:{CNPJ:num('CNPJ'),IE:num('IE'),xNome:v('xNome'),xFant:v('xFant'),enderEmit:{xLgr:v('xLgr'),nro:v('nro'),xBairro:v('xBairro'),cMun:v('cMun'),xMun:v('xMun'),CEP:num('CEP'),UF:v('UF').toUpperCase(),fone:num('fone')}},
+    infModal:{versaoModal:'3.00',rodo:{infANTT:{RNTRC:v('RNTRC')},veicTracao:{placa:v('placa').toUpperCase().replace(/[^A-Z0-9]/g,''),tara:num('tara'),capKG:num('capKG'),condutor:[{xNome:v('condNome'),CPF:num('condCPF')}],tpRod:v('tpRod'),tpCar:v('tpCar'),UF:v('ufV').toUpperCase()}}},
+    infDoc:{infMunDescarga:[{cMunDescarga:v('cMunD'),xMunDescarga:v('xMunD'),infCTe:cte.map(chCTe=>({chCTe})),infNFe:nfe.map(chNFe=>({chNFe}))}]},
+    seg:v('xSeg')||v('nApol')?[{infResp:{respSeg:v('respSeg'),CNPJ:v('respSeg')==='2'?num('respDoc'):''},infSeg:{xSeg:v('xSeg'),CNPJ:num('cnpjSeg')},nApol:v('nApol'),nAver:v('nAver')?[v('nAver')]:[]}]:[],
+    prodPred:{tpCarga:v('tpCarga'),xProd:v('xProd'),infLotacao:num('cepC')&&num('cepD')?{infLocalCarrega:{CEP:num('cepC')},infLocalDescarrega:{CEP:num('cepD')}}:{}},
+    tot:{qCTe:cte.length?String(cte.length):'',qNFe:nfe.length?String(nfe.length):'',vCarga:dec('vCarga',2),cUnid:v('cUnid'),qCarga:dec('qCarga',4)},
+    infAdic:{infCpl:v('infCpl')}}}});
+}
+const log=m=>$('log').textContent=typeof m==='string'?m:JSON.stringify(m,null,2);
+async function api(rota,corpo){
+  if(!v('token')) throw Error('Informe o token de acesso.');
+  // Sem URL personalizada, usa as rotas da aplicação publicada ou local.
+  const base=v('base').replace(/\/$/,'');
+  const url=base ? base+rota : rota;
+  let r;
+  try {
+    r=await fetch(url,{
+      method:'POST',
+      headers:{'Content-Type':'application/json','X-AUTH-TOKEN':v('token')},
+      body:JSON.stringify({'X-AUTH-TOKEN':v('token'),...corpo})
+    });
+  } catch(e) {
+    const detalhe=e && e.message ? e.message : String(e);
+    throw Error(`Não foi possível conectar ao servidor (${url}). ${location.protocol==='file:'?'Abra a aplicação pelo servidor ou pelo endereço do Netlify.':'Verifique a conexão e a disponibilidade do servidor. Detalhe: '+detalhe}`);
+  }
+  const t=await r.text();
+  let dados;
+  try { dados=t ? JSON.parse(t) : {}; }
+  catch { throw Error(`Resposta inválida do servidor/API (HTTP ${r.status}). ${t.slice(0,700)||'A resposta veio vazia.'}`); }
+  if(!r.ok) {
+    const msg=dados.mensagem||dados.message||dados.erro||dados.motivo||JSON.stringify(dados);
+    throw Error(`Falha HTTP ${r.status}: ${msg}`);
+  }
+  return dados;
+}
+function link(nome,partes,tipo){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(partes,{type:tipo}));a.download=a.textContent=nome;$('links').append(a,document.createElement('br'))}
+const acao=(id,fn)=>$(id).onclick=async e=>{e.preventDefault();const b=e.target;b.disabled=true;try{await fn()}catch(x){log(x.message)}b.disabled=false};
+acao('gerar',()=>{if(!$('f').reportValidity())return;$('json').value=JSON.stringify(montar(),null,2);log('JSON gerado. Revise e clique em Emitir.')});
+acao('emitir',async()=>{
+  if(!v('json')) throw Error('Gere o JSON primeiro.');
+  const c=JSON.parse(v('json'));
+  if(c.MDFe.infMDFe.ide.tpAmb==='1'&&!b2()) return;
+  log('Enviando…');const r=await api('/mdfe/issue',c);log(r);
+  if(r.nsNRec||r.nsNrec) $('nsNRec').value=r.nsNRec||r.nsNrec;
+});
+// produção exige segundo clique
+let armado=false;function b2(){if(armado){armado=false;return true}armado=true;log('PRODUÇÃO: este MDF-e terá valor fiscal. Clique em Emitir novamente para confirmar.');return false}
+acao('status',async()=>{
+  if(!v('nsNRec')) throw Error('Informe o nsNRec.');
+  const r=await api('/mdfe/issue/status',{CNPJ:num('CNPJ'),nsNRec:v('nsNRec')});log(r);
+  if(r.chMDFe) $('chave').value=r.chMDFe;
+});
+acao('baixar',async()=>{
+  const c=v('json')?JSON.parse(v('json')):null;
+  const r=await api('/mdfe/get',{chMDFe:v('chave'),tpAmb:c?c.MDFe.infMDFe.ide.tpAmb:v('tpAmb'),tpDown:'XP'});
+  $('links').textContent='';
+  if(r.xml) link(v('chave')+'-mdfe.xml',[r.xml],'application/xml');
+  if(r.pdf) link(v('chave')+'-damdfe.pdf',[Uint8Array.from(atob(r.pdf),x=>x.charCodeAt(0))],'application/pdf');
+  log({status:r.status,motivo:r.motivo,erro:r.erro});
+});
+</script></html>
